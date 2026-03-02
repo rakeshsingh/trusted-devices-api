@@ -1,0 +1,18 @@
+name = "veridevice-api"
+main = "worker.py"
+compatibility_date = "2026-02-12"
+compatibility_flags = ["python_workers"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "test-veridevice"
+database_id = "b739c8d5-7f82-42e8-9756-f4bf7c7a537b"
+
+[vars]
+DATABASE_URL = "sqlite://db.sqlite3"
+# Add your Cloudflare Account details here if d1-tortoise requires them
+# CF_ACCOUNT_ID = ""
+# CF_API_TOKEN = ""
+[env.staging.observability]
+enabled = true
+head_sampling_rate = 1
