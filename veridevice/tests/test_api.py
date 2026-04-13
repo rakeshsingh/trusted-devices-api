@@ -8,27 +8,33 @@ import uuid
 import os
 
 
+@pytest.fixture(scope="session", autouse=True)
+def set_test_env():
+    os.environ["PYTEST_RUNNING"] = "true"
+    # Use local sqlite if D1 is not configured
+    is_d1 = settings.cf_account_id and settings.cf_api_token
+    if not is_d1:
+        settings.database_url = "sqlite://test_db.sqlite3"
+
 @pytest.fixture(scope="module")
-async def client():
-    # Use a separate test database file
-    test_db = "test_db.sqlite3"
-    settings.database_url = f"sqlite://{test_db}"
-    
-    # Ensure PYTEST_RUNNING is NOT set for this part to use LocalSQLiteDatabase
-    # Or just let it use LocalSQLiteDatabase because CF credentials won't be there
-    
+async def db():
+    async for database in get_db():
+        yield database
+        break
+
+@pytest.fixture(scope="module")
+async def client(db):
     await init_db()
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as c:
         yield c
     
-    if os.path.exists(test_db):
+    is_d1 = settings.cf_account_id and settings.cf_api_token
+    test_db = "test_db.sqlite3"
+    if not is_d1 and os.path.exists(test_db):
         os.remove(test_db)
 
 @pytest.fixture(autouse=True)
-async def setup_organization():
-    test_db_path = settings.database_url.replace("sqlite://", "")
-    db = LocalSQLiteDatabase(test_db_path)
-    
+async def setup_organization(db):
     await db.execute("DELETE FROM AuditLog")
     await db.execute("DELETE FROM DeviceCredential")
     await db.execute("DELETE FROM DeviceOwner")
@@ -62,6 +68,8 @@ async def test_register_device(client: AsyncClient):
     data = response.json()
     assert data["status"] == "PENDING"
     assert "device_id" in data
+    # Ensure device_id is a valid UUID
+    uuid.UUID(data["device_id"])
     assert data["credential_id"] == "cred_123"
 
 @pytest.mark.asyncio
@@ -109,19 +117,24 @@ async def test_device_details(client: AsyncClient):
             }
         },
     )
-    device_id = reg_response.json()["device_id"]
+    data = reg_response.json()
+    device_id = data["device_id"]
+    # Ensure device_id is a valid UUID
+    uuid.UUID(device_id)
 
     response = await client.get(f"/api/v1/devices/{device_id}")
     assert response.status_code == 200
     data = response.json()
     assert data["id"] == device_id
+    # Ensure data["id"] is a valid UUID
+    uuid.UUID(data["id"])
     assert data["device_name"] == "Test MacBook Pro 2"
     assert len(data["credentials"]) == 1
     assert data["credentials"][0]["id"] == "cred_2"
 
 
 @pytest.mark.asyncio
-async def test_admin_actions(client: AsyncClient):
+async def test_admin_actions(client: AsyncClient, db):
     reg_response = await client.post(
         "/api/v1/devices/register",
         json={
@@ -138,7 +151,10 @@ async def test_admin_actions(client: AsyncClient):
             }
         },
     )
-    device_id = reg_response.json()["device_id"]
+    data = reg_response.json()
+    device_id = data["device_id"]
+    # Ensure device_id is a valid UUID
+    uuid.UUID(device_id)
 
     # Approve
     response = await client.post(
@@ -148,11 +164,13 @@ async def test_admin_actions(client: AsyncClient):
     assert response.status_code == 200
     data = response.json()
     assert data["new_status"] == "TRUSTED"
+    # Ensure audit_log_id is also a valid UUID
+    uuid.UUID(data["audit_log_id"])
 
-    test_db_path = settings.database_url.replace("sqlite://", "")
-    db = LocalSQLiteDatabase(test_db_path)
-    async with db.execute("SELECT trust_status FROM Device WHERE id = ?", (device_id,)) as cursor:
+    async with db.execute("SELECT id, trust_status FROM Device WHERE id = ?", (device_id,)) as cursor:
         device = await cursor.fetchone()
+        # Ensure ID in database is a valid UUID
+        uuid.UUID(device["id"])
         assert device["trust_status"] == "TRUSTED"
 
     # Revoke
@@ -167,6 +185,7 @@ async def test_admin_actions(client: AsyncClient):
     async with db.execute("SELECT trust_status FROM Device WHERE id = ?", (device_id,)) as cursor:
         device = await cursor.fetchone()
         assert device["trust_status"] == "REVOKED"
+
 
 @pytest.mark.asyncio
 async def test_fingerprint_collision(client: AsyncClient):
@@ -204,6 +223,10 @@ async def test_fingerprint_collision(client: AsyncClient):
         },
     )
     assert response.status_code == 409
+    data = response.json()
+    assert data["detail"]["error"]["code"] == "FINGERPRINT_COLLISION"
+    # Ensure existing_device_id is a valid UUID
+    uuid.UUID(data["detail"]["error"]["existing_device_id"])
     assert "FINGERPRINT_COLLISION" in response.text
 
 @pytest.mark.asyncio
@@ -225,6 +248,8 @@ async def test_telemetry(client: AsyncClient):
         },
     )
     device_id = reg_response.json()["device_id"]
+    # Ensure device_id is a valid UUID
+    uuid.UUID(device_id)
 
     response = await client.post(
         f"/api/v1/devices/{device_id}/telemetry",
@@ -258,6 +283,8 @@ async def test_evaluation(client: AsyncClient):
         },
     )
     device_id = reg_response.json()["device_id"]
+    # Ensure device_id is a valid UUID
+    uuid.UUID(device_id)
 
     # Not trusted yet
     response = await client.post(
@@ -269,7 +296,10 @@ async def test_evaluation(client: AsyncClient):
         }
     )
     assert response.status_code == 200
-    assert response.json()["decision"] == "DENY"
+    data = response.json()
+    assert data["decision"] == "DENY"
+    if data["device_id"]:
+        uuid.UUID(data["device_id"])
 
     # Approve
     await client.post(
@@ -287,13 +317,17 @@ async def test_evaluation(client: AsyncClient):
         }
     )
     assert response.status_code == 200
-    assert response.json()["decision"] == "ALLOW"
-    assert response.json()["trust_score"] == 100
+    data = response.json()
+    assert data["decision"] == "ALLOW"
+    assert data["trust_score"] == 100
+    assert data["device_id"] == device_id
+    # Ensure device_id in response is a valid UUID
+    uuid.UUID(data["device_id"])
 
 @pytest.mark.asyncio
 async def test_audit_logs(client: AsyncClient):
     # Trigger an action that creates a log
-    await client.post(
+    reg_response = await client.post(
         "/api/v1/devices/register",
         json={
             "device_name": "Audit Device",
@@ -309,9 +343,16 @@ async def test_audit_logs(client: AsyncClient):
             }
         },
     )
+    device_id = reg_response.json()["device_id"]
+    uuid.UUID(device_id)
 
     response = await client.get("/api/v1/admin/audit-logs")
     assert response.status_code == 200
     data = response.json()
     assert "logs" in data
     assert len(data["logs"]) > 0
+    # Ensure first log has a valid UUID for id and potentially target_device_id
+    first_log = data["logs"][0]
+    uuid.UUID(first_log["id"])
+    if first_log["target_device_id"]:
+        uuid.UUID(first_log["target_device_id"])

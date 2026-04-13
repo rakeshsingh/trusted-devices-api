@@ -1,26 +1,16 @@
 [project]
-name = "trusted-devices"
+name = "trusted-devices-api"
 version = "0.1.0"
-description = "Add your description here"
+description = "trusted devices api, using cloudflare python worker and d1 database"
 readme = "README.md"
-requires-python = ">=3.14"
-dependencies = [
-    "fastapi",
-    "pydantic-settings",
-    "requests",
-    "trio",
-    "pluggy",
-    "pytest",
-]
+requires-python = ">=3.12"
+dependencies = ["fastapi", "requests"]
 
 [dependency-groups]
 dev = [
-    "workers-py",
-    "workers-runtime-sdk",
-    "pytest",
-    "httpx>=0.28.1",
-    "pytest-asyncio>=1.3.0",
-]
+    "workers-py", 
+    "workers-runtime-sdk"
+    ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

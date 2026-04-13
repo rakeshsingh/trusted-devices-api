@@ -3,8 +3,12 @@ import json
 import os
 import asyncio
 import sqlite3
+import logging
 from typing import Any, List, Optional, Union
 from veridevice.core.config import settings
+from fastapi import Request
+
+logger = logging.getLogger(__name__)
 
 # Detect if we are running inside a Cloudflare Worker (Pyodide)
 IS_WORKER = False
@@ -13,6 +17,9 @@ try:
     IS_WORKER = True
 except ImportError:
     pass
+
+# Global variable to store worker environment when running in Cloudflare
+WORKER_ENV = None
 
 class D1Response:
     def __init__(self, db: Union['D1Database', 'LocalSQLiteDatabase', 'BindingD1Database'], sql: str, params: Optional[List[Any]] = None):
@@ -86,7 +93,13 @@ class D1Database:
         }
         try:
             response = requests.post(self.url, headers=self.headers, json=payload, timeout=10)
-            response.raise_for_status()
+            if response.status_code != 200:
+                try:
+                    error_data = response.json()
+                    raise Exception(f"D1 API error ({response.status_code}): {json.dumps(error_data)}")
+                except ValueError:
+                    raise Exception(f"D1 API error ({response.status_code}): {response.text}")
+            
             data = response.json()
             if not data.get("success"):
                 errors = data.get("errors", [])
@@ -99,6 +112,8 @@ class D1Database:
             # Return the first result's rows
             return result_list[0].get("results", [])
         except requests.exceptions.RequestException as e:
+            if hasattr(e, 'response') and e.response is not None:
+                raise Exception(f"D1 Request failed: {str(e)} - {e.response.text}")
             raise Exception(f"D1 Request failed: {str(e)}")
 
     def execute(self, sql: str, params: Optional[Union[List[Any], tuple]] = None) -> D1Response:
@@ -210,14 +225,26 @@ class LocalSQLiteDatabase:
     async def __aexit__(self, exc_type, exc_val, exc_tb):
         pass
 
-async def get_db(request: Optional[Any] = None):
+async def get_db(request: Request = None):
     # If running in Worker, try to get D1 binding from ASGI scope (env)
-    if IS_WORKER and request and hasattr(request, "scope"):
-        env = request.scope.get("env")
+    if IS_WORKER:
+        # Check if we have env from global (stored by worker.py)
+        global WORKER_ENV
+        env = WORKER_ENV
+        
+        # Check if we have a request with scope if env is not in global
+        if not env and request and hasattr(request, "scope"):
+            # Log scope keys for debugging
+            logger.debug(f"ASGI Scope keys: {list(request.scope.keys())}")
+            # Try different common locations for 'env' in ASGI scope
+            env = request.scope.get("env") or request.scope.get("cloudflare.env")
+            
         if env and hasattr(env, "DB"):
             yield BindingD1Database(env.DB)
             return
-
+        else:
+            logger.warning(f"D1 'DB' binding not found in worker. global_env={WORKER_ENV is not None}, request={request is not None}")
+    
     # Fallback to REST API if configured
     if settings.cf_account_id and settings.cf_api_token:
         db_id = settings.prod_database_id
@@ -232,6 +259,8 @@ async def get_db(request: Optional[Any] = None):
         if not os.path.isabs(DB_PATH) and not DB_PATH.startswith("/"):
              # If running in worker, we might need a specific path or it will be in /
              pass
+        
+        logger.debug(f"Falling back to LocalSQLiteDatabase with path: {DB_PATH}")
         db = LocalSQLiteDatabase(DB_PATH)
         yield db
 

@@ -4,6 +4,6 @@ import os
 
 if __name__ == "__main__":
     # Ensure we are in the right directory
-    os.environ["DATABASE_URL"] = "sqlite:///home/mitthoo/personal/github/trusted-devices-api/db.sqlite3"
+    os.environ["DATABASE_URL"] = f"sqlite://{os.path.join(os.getcwd(), 'db.sqlite3')}"
     asyncio.run(init_db())
     print("Database initialized.")
