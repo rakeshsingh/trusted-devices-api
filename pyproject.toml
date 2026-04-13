@@ -1,15 +1,16 @@
 [project]
 name = "trusted-devices-api"
 version = "0.1.0"
-description = "trusted devices api, using cloudflare python worker and d1 database"
+description = "Trusted Devices API using FastAPI and local SQLite"
 readme = "README.md"
 requires-python = ">=3.12"
-dependencies = ["fastapi", "requests"]
+dependencies = ["fastapi", "requests", "aiosqlite"]
 
 [dependency-groups]
 dev = [
-    "workers-py", 
-    "workers-runtime-sdk"
+    "pytest",
+    "pytest-asyncio",
+    "uvicorn"
     ]
 
 [tool.pytest.ini_options]

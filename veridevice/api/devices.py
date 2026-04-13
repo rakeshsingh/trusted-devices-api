@@ -13,7 +13,7 @@ from veridevice.models.pydantic_models import (
     DeviceCredentialRevokeRequest,
     TrustStatus,
 )
-from veridevice.core.database import get_db, D1Database, BindingD1Database, LocalSQLiteDatabase
+from veridevice.core.database import get_db, Database
 from typing import List, Optional, Union
 import logging
 import uuid
@@ -36,30 +36,22 @@ admin_router = APIRouter(
 
 @router.post("/register", response_model=DeviceRegisterResponse, status_code=201)
 async def register_device(
+    org_id: uuid.UUID,
     request: Request,
     device_registration: DeviceRegisterRequest,
-    x_organization_id: Optional[uuid.UUID] = Header(None),
-    db: Union[D1Database, BindingD1Database, LocalSQLiteDatabase] = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     try:
-        if not x_organization_id:
-            async with db.execute("SELECT id FROM Organization LIMIT 1") as cursor:
-                row = await cursor.fetchone()
-                if not row:
-                     raise HTTPException(status_code=400, detail="Organization context required for registration")
-                org_id = row["id"]
-        else:
-            async with db.execute("SELECT id FROM Organization WHERE id = ?", (str(x_organization_id),)) as cursor:
-                row = await cursor.fetchone()
-                if not row:
-                    raise HTTPException(status_code=404, detail="Organization not found")
-                org_id = row["id"]
+        async with db.execute("SELECT id FROM Organization WHERE id = ?", (str(org_id),)) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Organization not found")
 
         serial_number_hash = sha256(device_registration.serial_number.encode()).hexdigest()
 
         async with db.execute(
             "SELECT id, fingerprint_collision_count FROM Device WHERE fingerprint = ? AND organization_id = ?",
-            (device_registration.fingerprint, org_id)
+            (device_registration.fingerprint, str(org_id))
         ) as cursor:
             existing_device = await cursor.fetchone()
 
@@ -80,7 +72,7 @@ async def register_device(
         device_id = str(uuid.uuid4())
         await db.execute(
             "INSERT INTO Device (id, organization_id, device_name, serial_number_hash, fingerprint, platform, platform_version, trust_status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (device_id, org_id, device_registration.device_name, serial_number_hash, device_registration.fingerprint, device_registration.platform, device_registration.platform_version, "PENDING")
+            (device_id, str(org_id), device_registration.device_name, serial_number_hash, device_registration.fingerprint, device_registration.platform, device_registration.platform_version, "PENDING")
         )
 
         # Create credential
@@ -94,7 +86,7 @@ async def register_device(
         audit_id = str(uuid.uuid4())
         await db.execute(
             "INSERT INTO AuditLog (id, organization_id, actor_id, actor_type, action_type, target_device_id, target_resource, result, source_ip) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            (audit_id, org_id, "user@example.com", "USER", "DEVICE_REGISTERED", device_id, device_id, "SUCCESS", request.client.host if request.client else "unknown")
+            (audit_id, str(org_id), "user@example.com", "USER", "DEVICE_REGISTERED", device_id, device_id, "SUCCESS", request.client.host if request.client else "unknown")
         )
         
         await db.commit()
@@ -114,33 +106,25 @@ async def register_device(
 
 @router.get("", response_model=DeviceList)
 async def list_devices(
+    org_id: uuid.UUID,
     page: int = Query(1, ge=1),
     limit: int = Query(50, ge=1, le=200),
     status: TrustStatus = Query(None),
     owner_email: str = Query(None),
     sort: str = Query("created_at"),
     order: str = Query("desc"),
-    x_organization_id: Optional[uuid.UUID] = Header(None),
-    db: Union[D1Database, BindingD1Database, LocalSQLiteDatabase] = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     try:
-        if not x_organization_id:
-            async with db.execute("SELECT id FROM Organization LIMIT 1") as cursor:
-                row = await cursor.fetchone()
-                if not row:
-                     raise HTTPException(status_code=404, detail="Organization not found")
-                org_id = row["id"]
-        else:
-            async with db.execute("SELECT id FROM Organization WHERE id = ?", (str(x_organization_id),)) as cursor:
-                row = await cursor.fetchone()
-                if not row:
-                    raise HTTPException(status_code=404, detail="Organization not found")
-                org_id = row["id"]
+        async with db.execute("SELECT id FROM Organization WHERE id = ?", (str(org_id),)) as cursor:
+            row = await cursor.fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Organization not found")
 
         query = "SELECT d.* FROM Device d"
         params = []
         where_clauses = ["d.organization_id = ?"]
-        params.append(org_id)
+        params.append(str(org_id))
 
         if status:
             where_clauses.append("d.trust_status = ?")
@@ -205,21 +189,16 @@ async def list_devices(
 
 @router.get("/{device_id}", response_model=DeviceDetail)
 async def get_device_details(
+    org_id: uuid.UUID,
     device_id: uuid.UUID, 
-    x_organization_id: Optional[uuid.UUID] = Header(None),
-    db: Union[D1Database, BindingD1Database, LocalSQLiteDatabase] = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     try:
-        async with db.execute("SELECT * FROM Device WHERE id = ?", (str(device_id),)) as cursor:
+        async with db.execute("SELECT * FROM Device WHERE id = ? AND organization_id = ?", (str(device_id), str(org_id))) as cursor:
             device = await cursor.fetchone()
         
         if not device:
-            raise HTTPException(status_code=404, detail="Device not found")
-
-        if x_organization_id and device["organization_id"] != str(x_organization_id):
-            raise HTTPException(
-                status_code=403, detail="Access denied to this organization's device"
-            )
+            raise HTTPException(status_code=404, detail="Device not found in this organization")
 
         # Fetch owners
         owners = []
@@ -277,17 +256,18 @@ async def get_device_details(
 
 @router.post("/{device_id}/telemetry", response_model=TelemetryResponse)
 async def send_telemetry(
+    org_id: uuid.UUID,
     device_id: uuid.UUID,
     telemetry: TelemetryRequest,
     x_device_signature: str = Header(None),
-    db: Union[D1Database, BindingD1Database, LocalSQLiteDatabase] = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     try:
-        async with db.execute("SELECT platform, trust_status FROM Device WHERE id = ?", (str(device_id),)) as cursor:
+        async with db.execute("SELECT platform, trust_status FROM Device WHERE id = ? AND organization_id = ?", (str(device_id), str(org_id))) as cursor:
             device = await cursor.fetchone()
         
         if not device:
-            raise HTTPException(status_code=404, detail="Device not found")
+            raise HTTPException(status_code=404, detail="Device not found in this organization")
 
         # In a real app, verify x_device_signature here
 
@@ -313,17 +293,18 @@ async def send_telemetry(
 
 @admin_router.post("/{device_id}/action")
 async def device_action(
+    org_id: uuid.UUID,
     request: Request, 
     device_id: uuid.UUID, 
     admin_action: AdminActionRequest,
-    db: Union[D1Database, BindingD1Database, LocalSQLiteDatabase] = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     try:
-        async with db.execute("SELECT organization_id, trust_status FROM Device WHERE id = ?", (str(device_id),)) as cursor:
+        async with db.execute("SELECT organization_id, trust_status FROM Device WHERE id = ? AND organization_id = ?", (str(device_id), str(org_id))) as cursor:
             device = await cursor.fetchone()
         
         if not device:
-            raise HTTPException(status_code=404, detail="Device not found")
+            raise HTTPException(status_code=404, detail="Device not found in this organization")
 
         previous_status = device["trust_status"]
         new_status = previous_status
@@ -361,17 +342,18 @@ async def device_action(
 
 @admin_router.post("/{device_id}/transfer")
 async def transfer_ownership(
+    org_id: uuid.UUID,
     request: Request, 
     device_id: uuid.UUID, 
     transfer: DeviceTransferRequest,
-    db: Union[D1Database, BindingD1Database, LocalSQLiteDatabase] = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     try:
-        async with db.execute("SELECT organization_id FROM Device WHERE id = ?", (str(device_id),)) as cursor:
+        async with db.execute("SELECT organization_id FROM Device WHERE id = ? AND organization_id = ?", (str(device_id), str(org_id))) as cursor:
             device = await cursor.fetchone()
         
         if not device:
-            raise HTTPException(status_code=404, detail="Device not found")
+            raise HTTPException(status_code=404, detail="Device not found in this organization")
 
         previous_owner_email = None
         async with db.execute("SELECT id, user_email FROM DeviceOwner WHERE device_id = ? AND is_primary = 1", (str(device_id),)) as cursor:
@@ -411,21 +393,22 @@ async def transfer_ownership(
 
 @admin_router.post("/{device_id}/credentials/{credential_id}/revoke")
 async def revoke_credential(
+    org_id: uuid.UUID,
     request: Request,
     device_id: uuid.UUID,
     credential_id: str,
     revoke: DeviceCredentialRevokeRequest,
-    db: Union[D1Database, BindingD1Database, LocalSQLiteDatabase] = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
     try:
         async with db.execute(
-            "SELECT dc.id, d.organization_id FROM DeviceCredential dc JOIN Device d ON dc.device_id = d.id WHERE dc.device_id = ? AND dc.credential_id = ?",
-            (str(device_id), credential_id)
+            "SELECT dc.id, d.organization_id FROM DeviceCredential dc JOIN Device d ON dc.device_id = d.id WHERE dc.device_id = ? AND dc.credential_id = ? AND d.organization_id = ?",
+            (str(device_id), credential_id, str(org_id))
         ) as cursor:
             row = await cursor.fetchone()
         
         if not row:
-            raise HTTPException(status_code=404, detail="Credential not found")
+            raise HTTPException(status_code=404, detail="Credential not found in this organization")
 
         await db.execute("UPDATE DeviceCredential SET status = ? WHERE id = ?", ("REVOKED", row["id"]))
 

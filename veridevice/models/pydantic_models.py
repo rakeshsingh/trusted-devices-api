@@ -16,6 +16,11 @@ class OrganizationBase(BaseModel):
 class OrganizationCreate(OrganizationBase):
     pass
 
+class OrganizationUpdate(BaseModel):
+    name: Optional[str] = None
+    data_residency: Optional[DataResidency] = None
+    settings: Optional[Dict[str, Any]] = None
+
 class Organization(OrganizationBase):
     id: UUID4
     created_at: datetime.datetime

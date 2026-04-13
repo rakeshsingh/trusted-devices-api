@@ -1,4 +1,4 @@
-from fastapi import APIRouter, HTTPException, Header, Depends
+from fastapi import APIRouter, HTTPException, Depends
 from veridevice.models.pydantic_models import (
     EvaluationRequest,
     EvaluationResponse,
@@ -6,7 +6,7 @@ from veridevice.models.pydantic_models import (
     EvaluationBatchResponse,
     EvaluationBatchResult,
 )
-from veridevice.core.database import get_db, D1Database, BindingD1Database, LocalSQLiteDatabase
+from veridevice.core.database import get_db, Database
 from typing import Optional, Union
 import uuid
 import json
@@ -18,30 +18,22 @@ router = APIRouter(
 
 @router.post("/check", response_model=EvaluationResponse)
 async def evaluate_access(
+    org_id: uuid.UUID,
     evaluation: EvaluationRequest, 
-    x_organization_id: Optional[uuid.UUID] = Header(None),
-    db: Union[D1Database, BindingD1Database, LocalSQLiteDatabase] = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
-    if not x_organization_id:
-        async with db.execute("SELECT id FROM Organization LIMIT 1") as cursor:
-            row = await cursor.fetchone()
-            if not row:
-                 raise HTTPException(status_code=404, detail="Organization not found")
-            org_id = row["id"]
-    else:
-        async with db.execute("SELECT id FROM Organization WHERE id = ?", (str(x_organization_id),)) as cursor:
-            row = await cursor.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Organization not found")
-            org_id = row["id"]
+    async with db.execute("SELECT id FROM Organization WHERE id = ?", (str(org_id),)) as cursor:
+        row = await cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Organization not found")
 
     # Simple logic for MVP: check if device exists and is TRUSTED
     device = None
     if evaluation.device_id:
-        async with db.execute("SELECT id, trust_status FROM Device WHERE id = ? AND organization_id = ?", (str(evaluation.device_id), org_id)) as cursor:
+        async with db.execute("SELECT id, trust_status FROM Device WHERE id = ? AND organization_id = ?", (str(evaluation.device_id), str(org_id))) as cursor:
             device = await cursor.fetchone()
     elif evaluation.device_fingerprint:
-        async with db.execute("SELECT id, trust_status FROM Device WHERE fingerprint = ? AND organization_id = ?", (evaluation.device_fingerprint, org_id)) as cursor:
+        async with db.execute("SELECT id, trust_status FROM Device WHERE fingerprint = ? AND organization_id = ?", (evaluation.device_fingerprint, str(org_id))) as cursor:
             device = await cursor.fetchone()
 
     decision = "DENY"
@@ -62,7 +54,7 @@ async def evaluate_access(
     audit_id = str(uuid.uuid4())
     await db.execute(
         "INSERT INTO AuditLog (id, organization_id, actor_id, actor_type, action_type, target_device_id, target_resource, result, source_ip, metadata) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-        (audit_id, org_id, evaluation.user_email, "SERVICE", "ACCESS_EVALUATED", device["id"] if device else None, evaluation.user_email, "SUCCESS" if decision == "ALLOW" else "DENIED", evaluation.context.get("ip_address", "0.0.0.0"), json.dumps({"decision": decision, "trust_score": trust_score, "reasons": reasons}))
+        (audit_id, str(org_id), evaluation.user_email, "SERVICE", "ACCESS_EVALUATED", device["id"] if device else None, evaluation.user_email, "SUCCESS" if decision == "ALLOW" else "DENIED", evaluation.context.get("ip_address", "0.0.0.0"), json.dumps({"decision": decision, "trust_score": trust_score, "reasons": reasons}))
     )
     await db.commit()
 
@@ -78,27 +70,19 @@ async def evaluate_access(
 
 @router.post("/check/batch", response_model=EvaluationBatchResponse)
 async def evaluate_access_batch(
+    org_id: uuid.UUID,
     batch: EvaluationBatchRequest, 
-    x_organization_id: Optional[uuid.UUID] = Header(None),
-    db: Union[D1Database, BindingD1Database, LocalSQLiteDatabase] = Depends(get_db)
+    db: Database = Depends(get_db)
 ):
-    if not x_organization_id:
-        async with db.execute("SELECT id FROM Organization LIMIT 1") as cursor:
-            row = await cursor.fetchone()
-            if not row:
-                 raise HTTPException(status_code=404, detail="Organization not found")
-            org_id = row["id"]
-    else:
-        async with db.execute("SELECT id FROM Organization WHERE id = ?", (str(x_organization_id),)) as cursor:
-            row = await cursor.fetchone()
-            if not row:
-                raise HTTPException(status_code=404, detail="Organization not found")
-            org_id = row["id"]
+    async with db.execute("SELECT id FROM Organization WHERE id = ?", (str(org_id),)) as cursor:
+        row = await cursor.fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="Organization not found")
 
     results = []
     for item in batch.evaluations:
         # Reusing single evaluation logic (simplified for batch)
-        async with db.execute("SELECT trust_status FROM Device WHERE id = ? AND organization_id = ?", (str(item.device_id), org_id)) as cursor:
+        async with db.execute("SELECT trust_status FROM Device WHERE id = ? AND organization_id = ?", (str(item.device_id), str(org_id))) as cursor:
             device = await cursor.fetchone()
             
         decision = "DENY"
